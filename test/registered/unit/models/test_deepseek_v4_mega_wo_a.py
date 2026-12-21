@@ -115,6 +115,66 @@ class TestMegaWoA(CustomTestCase):
         )
         self.assertEqual(layer.mega_wo_a_recipe, (1, 1, 4096))
 
+    def test_prefill_output_projection_dispatch(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        layer = SimpleNamespace(
+            is_dsv41=True,
+            n_local_groups=8,
+            attn_mqa=None,
+            compress_ratio=2,
+            mega_cos_sin_cache=None,
+            mega_wo_a=(self.weight, self.scale),
+            mega_wo_a_recipe=(1, 1, 4096),
+            wo_b=SimpleNamespace(
+                quant_method=object.__new__(deepseek_v4.W8A8Fp8LinearMethod)
+            ),
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+
+        # Meta tensors cover the real layouts without allocating large buffers.
+        def run(rows, out=None):
+            x = torch.empty(rows, 8, 4096, device="meta", dtype=torch.float8_e4m3fn)
+            scale = torch.empty(rows, 8, device="meta")
+            backend = SimpleNamespace(forward=lambda **kwargs: (x, scale))
+            return deepseek_v4.MQALayer._mega_core(
+                layer, None, None, batch, backend, out=out
+            )
+
+        switch = deepseek_v4.envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O
+        with (
+            switch.override(True),
+            patch.object(deepseek_v4, "_is_sail", True),
+            patch.object(deepseek_v4.mhc, "run_deferred_attn_stats_fork"),
+            patch.object(
+                deepseek_v4, "is_in_breakable_cuda_graph", return_value=False
+            ) as graph,
+            patch.object(deepseek_v4, "try_deepgemm_project") as fused,
+            patch.object(deepseek_v4, "_fp8_wo_a_einsum") as fallback,
+        ):
+            for rows in (1, 257, 1024, 4097, 32768, 65536):
+                fused.return_value = deepseek_v4.ProjectedOutput(
+                    torch.empty(rows, 5120, device="meta")
+                )
+                self.assertIs(run(rows), fused.return_value)
+                self.assertEqual(fused.call_args.args[1].shape[0], rows)
+            fallback.assert_not_called()
+            fused.reset_mock()
+            with switch.override(False):
+                self.assertIs(run(17), fallback.return_value)
+            graph.return_value = True
+            self.assertIs(run(17), fallback.return_value)
+            graph.return_value = False
+            self.assertIs(run(17, out=torch.empty(0)), fallback.return_value)
+            for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                batch.forward_mode = mode
+                self.assertIs(run(1024), fallback.return_value)
+            fused.assert_not_called()
+            batch.forward_mode = ForwardMode.EXTEND
+            fused.return_value = None
+            self.assertIs(run(17), fallback.return_value)
+            fused.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -118,6 +118,10 @@ from sglang.srt.layers.moe.utils import (
     should_skip_post_experts_all_reduce,
     uses_per_rank_fused_shared_slots,
 )
+from sglang.srt.layers.ppu_dsv41_output_projection import (
+    ProjectedOutput,
+    try_deepgemm_project,
+)
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
 )
@@ -1780,7 +1784,7 @@ class MQALayer(MqaAttentionBase):
         attn_sink: torch.Tensor,
         forward_batch: ForwardBatch,
         attn_backend,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor] | ProjectedOutput:
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import pack_query
 
         if forward_batch.forward_mode.is_idle():
@@ -1821,7 +1825,7 @@ class MQALayer(MqaAttentionBase):
         attn_backend,
         allow_mxfp8_output: bool = False,
         out: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]] = None,
-    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor] | ProjectedOutput:
         """``out`` is a bf16 tensor or an (fp8, DeepGEMM-packed scale) pair."""
         mhc.run_deferred_attn_stats_fork()
         data, scale = attn_backend.forward(
@@ -1838,6 +1842,18 @@ class MQALayer(MqaAttentionBase):
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
+        if (
+            _is_sail
+            and out is None
+            and self.is_dsv41
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get()
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not is_in_breakable_cuda_graph()
+            and isinstance(self.wo_b.quant_method, W8A8Fp8LinearMethod)
+        ):
+            projected = try_deepgemm_project(self, o_fp8, o_s, *self.mega_wo_a)
+            if projected is not None:
+                return projected
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
                 rows,
@@ -3195,6 +3211,8 @@ class MQALayer(MqaAttentionBase):
             o = self._forward_mega(
                 q, kernel_num_heads, attn_sink, forward_batch, attn_backend
             )
+            if isinstance(o, ProjectedOutput):
+                return o.tensor
             return self._project_wo_b(o, defer_all_reduce)
 
         # save_kv_cache = kv is not None selects who writes the ring. When kv is
