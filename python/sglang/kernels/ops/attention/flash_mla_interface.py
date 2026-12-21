@@ -262,6 +262,18 @@ def supports_native_fp8_prefill() -> bool:
     return getattr(_mega, "NATIVE_FP8_PREFILL", False)
 
 
+def supports_native_fp8_rotated_prefill(index_width: int = 0) -> bool:
+    # The short window needs the async Q loader to avoid serializing KV loads.
+    return (
+        supports_native_fp8_prefill()
+        and getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL", False)
+        and (
+            index_width != 128
+            or getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL_128_ASYNC", False)
+        )
+    )
+
+
 def flash_mla_mega_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,

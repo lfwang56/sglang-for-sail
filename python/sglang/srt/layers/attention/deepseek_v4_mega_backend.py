@@ -10,6 +10,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import (
+    SWA_WINDOW,
     DeepseekV4AttnBackend,
     DSV4AttnMetadata,
 )
@@ -198,23 +199,52 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         return gather_tokens >= max(32768, 192 * num_qo_tokens)
 
     def native_q_projection_positions(self, batch, layer_id, ratio, rows):
-        # Use the exact int32 position table the consumer uses, including graph
-        # padding. Other shapes keep the BF16 projector and on-chip Q RoPE.
         if (
             batch is None
-            or not batch.forward_mode.is_target_verify()
-            or rows != 1024
-            or not self.native_fp8
+            or rows == 0
             or self.trtllm_attn
             or self.is_dspark_draft
             or ratio not in (0, 1, 2)
         ):
             return None
+        prefill = batch.forward_mode.is_extend_without_speculative()
+        if not prefill and not (
+            batch.forward_mode.is_target_verify() and rows == 1024 and self.native_fp8
+        ):
+            return None
+
+        from sglang.kernels.ops.attention import flash_mla_interface
+
         core = self.forward_metadata.core_attn_metadata
         if not isinstance(core, DSV4AttnMetadata) or core.positions is None:
             return None
-        pos = core.positions
+        # Use the same rows as the consumer, including any graph padding.
+        pos = core.positions[:rows] if prefill else core.positions
         if pos.shape != (rows,) or pos.dtype != torch.int32 or not pos.is_contiguous():
+            return None
+        if prefill:
+            from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
+                combined_topk_width,
+            )
+
+            # Mirror the gather's padded SWA + raw top-k width before Q_B.
+            # A BF16 fallback after projection would apply Q RoPE twice.
+            topk = 0
+            if ratio:
+                raw = core.sparse_raw_indices(ratio)
+                if raw is None:
+                    return None
+                topk = raw.shape[-1]
+            width = combined_topk_width(topk, SWA_WINDOW)
+            if (
+                self._can_use_native_fp8_prefill(64, width)
+                and flash_mla_interface.supports_native_fp8_rotated_prefill(width)
+                and self._use_sparse_prefill(batch, num_qo_tokens=rows)
+            ):
+                return pos
+            return None
+
+        if not flash_mla_interface.supports_native_fp8_rotated_query():
             return None
         pool = self.token_to_kv_pool
         main = pool.get_swa_key_buffer_radix(layer_id)

@@ -274,11 +274,22 @@ def flash_mla_mega_prefill(
         if kv.dtype != torch.float8_e4m3fn:
             kv = kv.to(torch.float8_e4m3fn)
         native_params["use_fp8_compute"] = True
+    groups = q.shape[1] // 8
+    if q.dtype == torch.float8_e4m3fn:
+        if (
+            not fp8_compute
+            or not getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL", False)
+            or q.shape[1:] != (64, 512)
+            or enable_q_norm
+        ):
+            raise ValueError("Rotated Q requires native H64 FP8 prefill without Q norm")
+        # Q_B already wrote [tile, head, lane]. Only the 4-D API skips Q RoPE.
+        q = q.view(q.shape[0], 32, 64, 16)
     # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
     return _mega.prefill(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
-        n_wv_group=q.shape[1] // 8,
+        n_wv_group=groups,
         q=q,
         kv=kv,
         indices=indices,

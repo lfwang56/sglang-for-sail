@@ -73,3 +73,71 @@ def test_mega_decode_fp8_dispatch_is_independent(monkeypatch, decode_fp8, prefil
                 api.flash_mla_mega_decode.call_args.kwargs["use_fp8_compute"]
                 is decode_fp8
             )
+
+
+@pytest.mark.parametrize("rows,ratio", [(1, 0), (131, 1), (4097, 2), (32769, 2)])
+def test_rotated_prefill_uses_consumer_metadata(rows, ratio):
+    from sglang.kernels.ops import attention
+    from sglang.srt.layers.attention import deepseek_v4_mega_backend as mega
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    backend = object.__new__(mega.DeepseekV4MegaAttnBackend)
+    backend.trtllm_attn = backend.is_dspark_draft = False
+    backend.is_dsv41 = True
+    core = object.__new__(mega.DSV4AttnMetadata)
+    core.positions_casual = torch.arange(17, 17 + rows + 3, dtype=torch.int32)
+    raw = torch.empty((rows, 512), dtype=torch.int32, device="meta")
+    core.c1_sparse_raw_indices = core.c2_sparse_raw_indices = raw
+    backend.forward_metadata = SimpleNamespace(core_attn_metadata=core)
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+    positions = backend.native_q_projection_positions
+    with (
+        mega.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(False),
+        mega.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(True),
+        mock.patch.object(
+            mega,
+            "get_platform",
+            return_value=SimpleNamespace(is_sail=True, device_sm=89),
+        ),
+        mock.patch.object(backend, "_use_sparse_prefill", return_value=True) as sparse,
+        mock.patch.object(attention, "flash_mla_interface", create=True) as api,
+    ):
+        pos = positions(batch, 0, ratio, rows)
+        assert pos.data_ptr() == core.positions.data_ptr()
+        assert torch.equal(pos, core.positions[:rows])
+        api.supports_native_fp8_rotated_prefill.assert_called_once_with(
+            640 if ratio else 128
+        )
+        sparse.return_value = False
+        assert positions(batch, 0, ratio, rows) is None
+        sparse.return_value = True
+        api.supports_native_fp8_rotated_prefill.return_value = False
+        assert positions(batch, 0, ratio, rows) is None
+        api.supports_native_fp8_rotated_prefill.return_value = True
+        with mega.envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.override(False):
+            assert positions(batch, 0, ratio, rows) is None
+        core.c1_sparse_raw_indices = torch.empty((rows, 2049), device="meta")
+        assert positions(batch, 0, 1, rows) is None
+        core.c1_sparse_raw_indices = None
+        assert positions(batch, 0, 1, rows) is None
+        core.positions_casual = core.positions.long()
+        assert positions(batch, 0, 0, rows) is None
+
+
+def test_sail_prefill_passes_rotated_query_as_a_view():
+    from sglang.srt.hardware_backend.sail.attention import flash_mla
+
+    q = torch.empty((17, 64, 512), dtype=torch.float8_e4m3fn)
+    with mock.patch.object(flash_mla, "_load_mega") as load:
+        mega = load.return_value
+        args = (q, q[:, :1], None, None, None, 1.0)
+        flash_mla.flash_mla_mega_prefill(*args, fp8_compute=True)
+        kwargs = mega.prefill.call_args.kwargs
+        assert kwargs["q"].shape == (17, 32, 64, 16)
+        assert kwargs["q"].data_ptr() == q.data_ptr()
+        assert kwargs["n_wv_group"] == 8
+        mega.NATIVE_FP8_ROTATED_PREFILL = False
+        with pytest.raises(ValueError, match="Rotated Q"):
+            flash_mla.flash_mla_mega_prefill(*args, fp8_compute=True)
+        flash_mla.flash_mla_mega_prefill(q.bfloat16(), *args[1:], fp8_compute=True)
+        assert mega.prefill.call_args.kwargs["q"].shape == (17, 64, 512)

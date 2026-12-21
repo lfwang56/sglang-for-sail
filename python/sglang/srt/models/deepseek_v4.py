@@ -1719,13 +1719,19 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _prepare_native_q_projection(self) -> None:
-        from sglang.kernels.ops.attention.flash_mla_interface import (
-            supports_native_fp8_rotated_query,
-        )
+        from sglang.kernels.ops.attention import flash_mla_interface
 
+        decode = (
+            envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+            and flash_mla_interface.supports_native_fp8_rotated_query()
+        )
+        prefill = (
+            envs.SGLANG_OPT_DSV41_MEGA_FP8_PREFILL.get()
+            and flash_mla_interface.supports_native_fp8_rotated_prefill()
+        )
         layer = self.wq_b
         if (
-            not envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+            not (decode or prefill)
             or self.q_head_norm
             or self.n_local_heads != 64
             or self.head_dim != 512
@@ -1739,7 +1745,6 @@ class MQALayer(MqaAttentionBase):
             or not layer.weight.is_contiguous()
             or layer.weight.dtype != torch.float8_e4m3fn
             or layer.weight_scale.shape != (32768, 1)
-            or not supports_native_fp8_rotated_query()
         ):
             return
         import deep_gemm
